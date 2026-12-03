@@ -67,6 +67,31 @@
     </nav>
   </div>
 
+  <!-- Стартовый экран: выбор режима -->
+  <div class="modal start" id="startModal" hidden>
+    <div class="sheet">
+      <div class="start-logo"><img src="assets/pieces/wN.svg" alt=""><img src="assets/pieces/bK.svg" alt=""></div>
+      <h2 class="start-title">Chess Trainer 2000</h2>
+      <p class="muted start-sub">Чем займёмся?</p>
+      <button type="button" class="mode-btn" id="modeContinue" hidden>
+        <span class="mode-ico">▶</span>
+        <span><b>Продолжить партию</b><small id="continueInfo">Вернуться к незаконченной игре</small></span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="bot">
+        <img src="assets/pieces/bQ.svg" alt="">
+        <span><b>Играть с ботом</b><small>Партия против Stockfish ~<span class="elo-val">2000</span> Elo с подсказками тренера</small></span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="w">
+        <img src="assets/pieces/wN.svg" alt="">
+        <span><b>Тренировать дебют</b><small>За белых: Итальянская, Испанская, Ферзевый гамбит…</small></span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="b">
+        <img src="assets/pieces/bN.svg" alt="">
+        <span><b>Тренировать защиту</b><small>За чёрных: Сицилианская, Французская, Каро-Канн…</small></span>
+      </button>
+    </div>
+  </div>
+
   <!-- Модальное окно: новая игра -->
   <div class="modal" id="newModal" hidden>
     <div class="sheet">
@@ -77,18 +102,17 @@
         <button type="button" class="pick" data-color="random"><img src="assets/pieces/wN.svg" alt="" class="half"><span>Случайно</span></button>
         <button type="button" class="pick" data-color="b"><img src="assets/pieces/bK.svg" alt=""><span>Чёрными</span></button>
       </div>
-      <button type="button" class="btn ghost" id="btnOpenings">♞ Тренировка дебютов и защит</button>
-      <button type="button" class="btn ghost" data-close>Отмена</button>
+      <button type="button" class="btn ghost" data-back>Назад</button>
     </div>
   </div>
 
   <!-- Модальное окно: выбор дебюта / защиты -->
   <div class="modal" id="openingModal" hidden>
     <div class="sheet">
-      <h2>Дебюты и защиты</h2>
-      <p class="muted">Соперник играет по теории, а вы находите правильные ходы. Тренер объясняет идею каждого хода. После линии партия продолжается против бота.</p>
+      <h2 id="openingTitle">Дебюты</h2>
+      <p class="muted">Соперник играет по теории, а вы находите правильные ходы. Тренер объясняет идею каждого хода. После линии можно доиграть партию против бота.</p>
       <div id="openingList"></div>
-      <button type="button" class="btn ghost" data-close>Закрыть</button>
+      <button type="button" class="btn ghost" data-back>Назад</button>
     </div>
   </div>
 

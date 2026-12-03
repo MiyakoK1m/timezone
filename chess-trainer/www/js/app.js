@@ -559,7 +559,7 @@ function gameOver() {
     phaseLabel: 'Итог',
     verdict: lastVerdict,
     body: '<div class="best"><b>' + esc(title) + '</b></div><div>' + esc(text) + '</div>',
-    actions: [{ label: 'Новая игра', cls: '', onClick: () => openModal('newModal') }],
+    actions: [{ label: 'Новая игра', cls: '', onClick: showStartScreen }],
   });
 }
 
@@ -569,14 +569,15 @@ function loadOpeningStats() {
   try { return JSON.parse(localStorage.getItem(STORE_OPENINGS) || '{}'); } catch (_) { return {}; }
 }
 
-function renderOpeningList() {
+function renderOpeningList(onlySide) {
   const stats = loadOpeningStats();
   const list = $('openingList');
   list.innerHTML = '';
   const groups = [
     { side: 'w', title: 'Дебюты за белых' },
     { side: 'b', title: 'Защиты за чёрных' },
-  ];
+  ].filter((g) => !onlySide || g.side === onlySide);
+  $('openingTitle').textContent = onlySide === 'w' ? 'Тренировать дебют' : onlySide === 'b' ? 'Тренировать защиту' : 'Дебюты и защиты';
   for (const g of groups) {
     const h = document.createElement('div');
     h.className = 'op-group';
@@ -591,9 +592,9 @@ function renderOpeningList() {
       b.innerHTML = '<img src="' + pieceUrl(op.side, 'n') + '" alt="">' +
         '<span class="op-text"><b>' + esc(op.name) + '</b><small>' + esc(op.about) + '</small></span>' +
         '<span class="op-stat">' + (st ? '✓ ' + st.done + '×' + (st.best === 0 ? '<br>без ошибок' : '<br>лучшее: ' + st.best + ' ош.') : plies + ' ходов') + '</span>';
-      b.addEventListener('click', () => {
+      b.addEventListener('click', async () => {
         closeModals();
-        if (phase === 'loading' || phase === 'error') return;
+        if (!(await whenEngineReady())) return;
         startOpening(op.id);
       });
       list.appendChild(b);
@@ -758,7 +759,7 @@ function finishOpening() {
 
 // ---------------- кнопки ----------------
 function undo() {
-  if (phase === 'loading' || phase === 'error') return;
+  if (phase === 'loading' || phase === 'error' || phase === 'menu') return;
   const hist = chess.history({ verbose: true });
   if (!hist.some((m) => m.color === playerColor)) {
     toast('Нечего отменять');
@@ -832,26 +833,42 @@ function closeModals() {
 function bindUI() {
   $('btnHint').addEventListener('click', hint);
   $('btnUndo').addEventListener('click', undo);
-  $('btnNew').addEventListener('click', () => openModal('newModal'));
+  $('btnNew').addEventListener('click', showStartScreen);
   $('btnSettings').addEventListener('click', () => openModal('settingsModal'));
 
   document.querySelectorAll('.modal').forEach((m) => {
     m.addEventListener('click', (e) => {
+      if (e.target.hasAttribute('data-back')) {
+        showStartScreen();
+        return;
+      }
+      // стартовый экран закрывается только выбором режима
+      if (m.id === 'startModal') return;
       if (e.target === m || e.target.hasAttribute('data-close')) closeModals();
     });
   });
-  document.querySelectorAll('#newModal .pick').forEach((b) => {
+  document.querySelectorAll('#startModal [data-mode]').forEach((b) => {
     b.addEventListener('click', () => {
       closeModals();
-      if (phase === 'loading' || phase === 'error') return;
-      newGame(b.dataset.color);
+      if (b.dataset.mode === 'bot') {
+        openModal('newModal');
+      } else {
+        renderOpeningList(b.dataset.mode);
+        openModal('openingModal');
+      }
     });
   });
-
-  $('btnOpenings').addEventListener('click', () => {
+  $('modeContinue').addEventListener('click', async () => {
     closeModals();
-    renderOpeningList();
-    openModal('openingModal');
+    if (!(await whenEngineReady())) return;
+    resumeGame();
+  });
+  document.querySelectorAll('#newModal .pick').forEach((b) => {
+    b.addEventListener('click', async () => {
+      closeModals();
+      if (!(await whenEngineReady())) return;
+      newGame(b.dataset.color);
+    });
   });
 
   $('optColor').addEventListener('change', (e) => { settings.color = e.target.value; saveSettings(); });
@@ -886,6 +903,48 @@ function bindUI() {
 }
 
 // ---------------- запуск ----------------
+let engineReady = null;   // Promise<boolean>: движок загружен
+
+function whenEngineReady() {
+  if (phase === 'error') return Promise.resolve(false);
+  return engineReady;
+}
+
+// Есть ли незаконченная партия/линия, которую можно продолжить.
+function hasResumableGame() {
+  if (mode === 'opening') {
+    const op = findOpening(openingId);
+    if (op && chess.history().length >= op.moves.length) return false; // линия уже пройдена
+  }
+  return chess.history().length > 0 && !chess.isGameOver();
+}
+
+function showStartScreen() {
+  closeModals();
+  const cont = $('modeContinue');
+  if (hasResumableGame() && phase !== 'over') {
+    const op = mode === 'opening' ? findOpening(openingId) : null;
+    $('continueInfo').textContent = op
+      ? (op.side === 'w' ? 'Дебют: ' : 'Защита: ') + op.name
+      : 'Партия против бота, ход ' + (Math.floor(chess.history().length / 2) + 1) + (playerColor === 'w' ? ', вы белыми' : ', вы чёрными');
+    cont.hidden = false;
+  } else {
+    cont.hidden = true;
+  }
+  openModal('startModal');
+}
+
+// Возобновление: если партия уже идёт (кнопка «Новая игра» посреди игры) —
+// просто закрываем меню; если приложение только открыто — запускаем ход.
+function resumeGame() {
+  if (phase === 'menu') {
+    const hist = chess.history({ verbose: true });
+    const last = hist[hist.length - 1];
+    if (last && last.color !== playerColor) botLastSan = last.san;
+    nextTurn();
+  }
+}
+
 async function boot() {
   applySettings();
   bindUI();
@@ -894,23 +953,26 @@ async function boot() {
   }
   board.setOrientation(playerColor);
   renderPosition();
+  phase = 'menu';
+  board.setInteractive(false);
   setStatus('thinking', 'Загрузка движка…');
-  setCoach({ body: spinner('Загружается Stockfish (работает офлайн)…') });
+  setCoach({ body: '<div class="muted">Выберите режим: игра с ботом, тренировка дебюта или защиты.</div>' });
   engine.onError = (err) => {
     phase = 'error';
     setStatus('over', 'Движок недоступен');
     setCoach({ body: '<div class="warn">' + esc(err.message) + '</div>' });
   };
-  try {
-    await engine.init();
-  } catch (err) {
-    engine.onError(err);
-    return;
-  }
-  const hist = chess.history({ verbose: true });
-  const last = hist[hist.length - 1];
-  if (last && last.color !== playerColor) botLastSan = last.san;
-  nextTurn();
+  engineReady = engine.init().then(
+    () => {
+      if (phase === 'menu') setStatus('over', 'Выберите режим');
+      return true;
+    },
+    (err) => {
+      engine.onError(err);
+      return false;
+    },
+  );
+  showStartScreen();
 }
 
 boot();
