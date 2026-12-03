@@ -27,9 +27,6 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: npm-пакеты (chess.js, stockfish, Capacitor) + копирование движка в www/
         run: npm ci
 
