@@ -50,6 +50,12 @@ let mode = 'game';         // game — игра с ботом | opening — тр
 let openingId = null;
 let opErrors = 0;
 let opHints = 0;
+let opStage = 'practice';  // demo — просмотр | practice — с показом хода | test — проверка без подсказок
+let botFull = false;       // бот на полной силе (после дебюта: «бой с сильным ботом»)
+let demoPly = 0;
+let demoTimer = null;
+let demoPlaying = false;
+const DEMO_STEP = 2200;    // пауза между ходами при просмотре, мс
 
 const board = new Board($('board'), {
   canPick(sq) {
@@ -81,7 +87,7 @@ function saveSettings() {
 function saveGame() {
   try {
     const moves = chess.history({ verbose: true }).map((m) => m.lan);
-    localStorage.setItem(STORE_GAME, JSON.stringify({ playerColor, moves, mode, openingId, opErrors, opHints }));
+    localStorage.setItem(STORE_GAME, JSON.stringify({ playerColor, moves, mode, openingId, opErrors, opHints, opStage, botFull }));
   } catch (_) { /* ignore */ }
 }
 
@@ -97,7 +103,10 @@ function restoreGame() {
       openingId = data.openingId;
       opErrors = data.opErrors || 0;
       opHints = data.opHints || 0;
+      opStage = ['demo', 'practice', 'test'].includes(data.opStage) ? data.opStage : 'practice';
+      if (opStage === 'demo') demoPly = data.moves.length;
     }
+    botFull = !!data.botFull && mode === 'game';
     return true;
   } catch (_) {
     chess.reset();
@@ -195,7 +204,8 @@ function updateEvalBar() {
   const txt = evalScore ? Coach.formatScore(evalScore) : '0.0';
   $('evalText').textContent = mode === 'opening' ? 'теория' : txt;
   $('coachScore').textContent = mode === 'opening' ? 'теория' : evalScore ? txt : '—';
-  $('eloBadge').textContent = mode === 'opening' ? 'Дебют' : 'Бот ' + settings.elo;
+  $('eloBadge').textContent = mode === 'opening' ? (opStage === 'demo' ? 'Просмотр' : opStage === 'test' ? 'Проверка' : 'Практика') : botLabel(true);
+  $('capLabelOpp').textContent = botLabel(true);
 }
 
 // Универсальная отрисовка карточки тренера.
@@ -481,14 +491,21 @@ function afterPlayerChecked() {
 }
 
 // ---------------- ход бота ----------------
+function botLabel(short) {
+  if (botFull) return short ? 'Бот MAX' : 'Сильный бот (полная сила)';
+  return short ? 'Бот ' + settings.elo : 'Бот ' + settings.elo + ' Elo';
+}
+
 async function startBotTurn() {
   phase = 'bot';
   board.setInteractive(false);
-  setStatus('thinking', 'Бот ' + settings.elo + ' Elo думает…');
-  setCoach({ verdict: lastVerdict, body: spinner('Бот ' + settings.elo + ' Elo выбирает ход…') });
+  setStatus('thinking', botLabel() + ' думает…');
+  setCoach({ verdict: lastVerdict, body: spinner(botFull ? 'Бот на полной силе ищет, как вас переиграть…' : botLabel() + ' выбирает ход…') });
   const t = token;
   const fen = chess.fen();
-  const r = await engine.analyse({ fen, multipv: 1, limitStrength: true, elo: settings.elo, movetime: BOT_MOVETIME });
+  const r = botFull
+    ? await engine.analyse({ fen, multipv: 1, limitStrength: false, movetime: 1000 })
+    : await engine.analyse({ fen, multipv: 1, limitStrength: true, elo: settings.elo, movetime: BOT_MOVETIME });
   if (t !== token || r.cancelled) return;
   if (!r.bestmove) {
     nextTurn();
@@ -508,6 +525,12 @@ async function startBotTurn() {
 }
 
 function nextTurn() {
+  if (mode === 'opening' && opStage === 'demo' && findOpening(openingId)) {
+    demoPlaying = false;
+    demoPly = chess.history().length;
+    renderDemo();
+    return;
+  }
   if (mode === 'opening') {
     const op = findOpening(openingId);
     const ply = chess.history().length;
@@ -602,12 +625,15 @@ function renderOpeningList(onlySide) {
   }
 }
 
-function startOpening(id) {
+function startOpening(id, stage = 'demo') {
   const op = findOpening(id);
   if (!op) return;
   token++;
+  clearTimeout(demoTimer);
   engine.newGame();
   mode = 'opening';
+  opStage = stage;
+  botFull = false;
   openingId = id;
   opErrors = 0;
   opHints = 0;
@@ -622,8 +648,128 @@ function startOpening(id) {
   board.setArrows([]);
   renderPosition();
   saveGame();
-  toast(op.name + (op.side === 'w' ? ' — вы белыми' : ' — вы чёрными'));
+  if (stage === 'demo') {
+    toast(op.name + ': смотрим линию');
+    demoPly = 0;
+    demoPlaying = true;
+    renderDemo();
+    scheduleDemo(900);
+    return;
+  }
+  toast(op.name + (stage === 'test' ? ': проверка без подсказок' : ': практика') + (op.side === 'w' ? ' (вы белыми)' : ' (вы чёрными)'));
   nextTurn();
+}
+
+// ---------- этап 1: просмотр линии ----------
+function demoSet(ply) {
+  const op = findOpening(openingId);
+  chess.reset();
+  for (let i = 0; i < ply; i++) chess.move(uciToMove(op.moves[i][0]));
+  demoPly = ply;
+  renderPosition();
+  saveGame();
+  renderDemo();
+}
+
+function scheduleDemo(delay) {
+  clearTimeout(demoTimer);
+  if (!demoPlaying) return;
+  const t = token;
+  demoTimer = setTimeout(() => {
+    if (t !== token || mode !== 'opening' || opStage !== 'demo' || !demoPlaying) return;
+    const op = findOpening(openingId);
+    if (demoPly < op.moves.length) {
+      demoSet(demoPly + 1);
+      scheduleDemo(DEMO_STEP);
+    } else {
+      demoPlaying = false;
+      renderDemo();
+    }
+  }, delay);
+}
+
+function demoControl(action) {
+  const op = findOpening(openingId);
+  if (action === 'prev') {
+    demoPlaying = false;
+    clearTimeout(demoTimer);
+    demoSet(Math.max(0, demoPly - 1));
+  } else if (action === 'next') {
+    demoPlaying = false;
+    clearTimeout(demoTimer);
+    demoSet(Math.min(op.moves.length, demoPly + 1));
+  } else if (action === 'toggle') {
+    demoPlaying = !demoPlaying;
+    if (demoPlaying && demoPly >= op.moves.length) demoSet(0);
+    renderDemo();
+    scheduleDemo(demoPly === 0 ? 600 : 900);
+  } else if (action === 'restart') {
+    demoPlaying = true;
+    demoSet(0);
+    scheduleDemo(600);
+  }
+}
+
+function renderDemo() {
+  const op = findOpening(openingId);
+  phase = 'demo';
+  board.setInteractive(false);
+  board.setMarks({});
+  const total = op.moves.length;
+  const ended = demoPly >= total;
+  setStatus(demoPlaying ? 'thinking' : 'over', ended ? 'Линия просмотрена' : 'Просмотр: ' + op.name);
+  updateEvalBar();
+  let body = '<div><b>' + esc(op.name) + '</b> <span class="muted">· ' + esc(op.eco) + ' · ' + demoPly + ' / ' + total + '</span></div>';
+  body += '<div class="progress"><div style="width:' + Math.round((demoPly / total) * 100) + '%"></div></div>';
+  if (demoPly === 0) {
+    board.setArrows([]);
+    body += '<div>' + esc(op.about) + '</div><div class="muted" style="margin-top:4px">Сначала посмотрите, как разыгрывается линия, затем сыграете её сами.</div>';
+  } else {
+    const [uci, comment] = op.moves[demoPly - 1];
+    const mover = (demoPly - 1) % 2 === 0 ? 'w' : 'b';
+    const mine = mover === playerColor;
+    board.setArrows([{ from: uci.slice(0, 2), to: uci.slice(2, 4), color: mine ? ARROW_BEST : ARROW_SECOND, opacity: 0.75, width: 0.15 }]);
+    const hist = chess.history({ verbose: true });
+    const last = hist[hist.length - 1];
+    body += '<div class="next-move">' + moveIcon(last.color, last.piece) + '<div><div>' + (mine ? '<span class="tag me">Ваш ход</span>' : '<span class="tag opp">Соперник</span>') +
+      ' <b>' + esc(describeMove(last)) + '</b> <span class="muted">(' + esc(last.san) + ')</span></div><div class="nm-why">' + esc(comment) + '</div></div></div>';
+  }
+  if (ended) body += '<div class="task">Линия просмотрена. Теперь сыграйте её сами — внизу будет показан каждый ваш ход.</div>';
+  const actions = ended
+    ? [
+        { label: '↺ Ещё раз', cls: 'ghost', onClick: () => demoControl('restart') },
+        { label: 'Начать практику', cls: '', onClick: () => startOpening(op.id, 'practice') },
+      ]
+    : [
+        { label: '‹', cls: 'ghost sm', onClick: () => demoControl('prev') },
+        { label: demoPlaying ? '❚❚' : '▶', cls: 'ghost sm', onClick: () => demoControl('toggle') },
+        { label: '›', cls: 'ghost sm', onClick: () => demoControl('next') },
+        { label: 'К практике', cls: '', onClick: () => startOpening(op.id, 'practice') },
+      ];
+  setCoach({ phaseLabel: 'Просмотр', body, actions });
+}
+
+function moveIcon(color, type) {
+  return '<img class="nm-icon" src="' + pieceUrl(color, type) + '" alt="">';
+}
+
+// «Конь g1 → f3», «Пешка e5 × d4», «Короткая рокировка (король e1 → g1)»
+function describeMove(m) {
+  if (m.flags.includes('k') || m.flags.includes('q')) {
+    return (m.flags.includes('k') ? 'Короткая' : 'Длинная') + ' рокировка (король ' + m.from + ' → ' + m.to + ')';
+  }
+  let t = Coach.cap(Coach.pieceName(m.piece)) + ' ' + m.from + (m.captured ? ' × ' : ' → ') + m.to;
+  if (m.promotion) t += ' = ' + Coach.pieceName(m.promotion);
+  return t;
+}
+
+function describeUci(fen, uci) {
+  try {
+    const c = new Chess(fen);
+    return c.move(uciToMove(uci));
+  } catch (_) {
+    return null;
+  }
 }
 
 function bookComment(index) {
@@ -653,7 +799,7 @@ function openingPlayerTurn(keepHint) {
   board.setInteractive(true);
   board.setMarks({});
   hintVisible = !!keepHint;
-  setStatus('player', 'Ваш ход по теории');
+  setStatus('player', opStage === 'test' ? 'Проверка: ваш ход по теории' : 'Практика: ваш ход');
   renderOpeningCoach();
 }
 
@@ -670,12 +816,19 @@ function renderOpeningCoach() {
   }
   const expected = op.moves[ply][0];
   if (hintVisible) {
-    const san = Coach.uciToSan(chess.fen(), expected);
-    body += '<div class="best">Ход по теории: <b>' + esc(san) + '</b></div><div>' + esc(bookComment(ply)) + '</div>';
     board.setArrows([{ from: expected.slice(0, 2), to: expected.slice(2, 4), color: ARROW_BEST, opacity: 0.85, width: 0.17 }]);
   } else {
-    body += '<div class="task">Найдите теоретический ход. Не уверены — нажмите «Подсказка».</div>';
     board.setArrows([]);
+  }
+  if (opStage === 'practice' || hintVisible) {
+    const m = describeUci(chess.fen(), expected);
+    if (m) {
+      body += '<div class="next-move todo">' + moveIcon(m.color, m.piece) + '<div><div><span class="tag me">Сделайте ход</span> <b>' + esc(describeMove(m)) + '</b> <span class="muted">(' + esc(m.san) + ')</span></div>' +
+        '<div class="nm-why">' + esc(bookComment(ply)) + '</div></div></div>';
+    }
+    if (!hintVisible) body += '<div class="muted small-note">Нужна стрелка на доске — нажмите «Подсказка».</div>';
+  } else {
+    body += '<div class="task">Проверка: найдите теоретический ход сами. Не уверены — «Подсказка».</div>';
   }
   body += '<div class="muted" style="margin-top:6px">Ошибок: ' + opErrors + ' · подсказок: ' + opHints + '</div>';
   setCoach({ phaseLabel: op.side === 'w' ? 'Дебют' : 'Защита', verdict: lastVerdict, body });
@@ -743,23 +896,36 @@ function finishOpening() {
   try { localStorage.setItem(STORE_OPENINGS, JSON.stringify(stats)); } catch (_) { /* ignore */ }
   setStatus('over', 'Линия пройдена!');
   const perfect = opErrors === 0 && opHints === 0;
-  let body = '<div class="best"><b>' + esc(op.name) + '</b> — ' + (perfect ? 'без единой ошибки! 🎉' : 'пройдено.') + '</div>';
+  let body = '<div class="best"><b>' + esc(op.name) + '</b> — ' + (opStage === 'test' ? (perfect ? 'проверка без единой ошибки! 🎉' : 'проверка пройдена.') : 'практика пройдена.') + '</div>';
   body += '<div>Ошибок: <b>' + opErrors + '</b>, подсказок: <b>' + opHints + '</b>. Пройдено раз: ' + st.done + '.</div>';
-  body += '<div class="muted" style="margin-top:4px">Теперь можно доиграть эту позицию против бота ' + settings.elo + ' Elo с тренером — так дебют закрепляется лучше всего.</div>';
-  setCoach({
-    phaseLabel: 'Итог',
-    verdict: lastVerdict,
-    body,
-    actions: [
-      { label: 'Играть с ботом', cls: '', onClick: () => { mode = 'game'; openingId = null; lastVerdict = null; saveGame(); updateEvalBar(); nextTurn(); } },
-      { label: 'Повторить', cls: 'ghost', onClick: () => startOpening(op.id) },
-    ],
-  });
+  if (opStage === 'practice') {
+    body += '<div class="muted" style="margin-top:4px">Следующий шаг — «Проверка»: та же линия, но ход уже не показывается. Или сразу в бой: сильный бот (полная сила Stockfish) будет стараться выиграть, а вам придётся менять план по ходу игры — тренер подскажет.</div>';
+  } else {
+    body += '<div class="muted" style="margin-top:4px">Теперь — бой: бот на полной силе Stockfish будет стараться вас обыграть из этой позиции. Тренер подсказывает лучшие ходы и разбирает ошибки.</div>';
+  }
+  const fight = { label: '⚔ Бой с сильным ботом', cls: '', onClick: fightBot };
+  const actions = opStage === 'practice'
+    ? [{ label: 'Проверка без подсказок', cls: 'ghost', onClick: () => startOpening(op.id, 'test') }, fight, { label: '↺ Посмотреть снова', cls: 'ghost', onClick: () => startOpening(op.id, 'demo') }]
+    : [fight, { label: 'Повторить проверку', cls: 'ghost', onClick: () => startOpening(op.id, 'test') }];
+  setCoach({ phaseLabel: 'Итог', verdict: lastVerdict, body, actions });
+}
+
+// ---------- этап 3: бой с сильным ботом из позиции дебюта ----------
+function fightBot() {
+  mode = 'game';
+  openingId = null;
+  botFull = true;
+  lastVerdict = null;
+  board.setArrows([]);
+  saveGame();
+  updateEvalBar();
+  toast('Бот играет на полной силе — держитесь!');
+  nextTurn();
 }
 
 // ---------------- кнопки ----------------
 function undo() {
-  if (phase === 'loading' || phase === 'error' || phase === 'menu') return;
+  if (phase === 'loading' || phase === 'error' || phase === 'menu' || phase === 'demo') return;
   const hist = chess.history({ verbose: true });
   if (!hist.some((m) => m.color === playerColor)) {
     toast('Нечего отменять');
@@ -784,6 +950,10 @@ function undo() {
 }
 
 function hint() {
+  if (phase === 'demo') {
+    toast('Сейчас просмотр линии — нажмите «К практике», чтобы сыграть самому');
+    return;
+  }
   if (phase === 'paused') {
     toast('Сначала разберите ошибку: «Отменить ход» или «Продолжить»');
     return;
@@ -808,6 +978,8 @@ function newGame(colorPref) {
   playerColor = colorPref === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : colorPref;
   mode = 'game';
   openingId = null;
+  botFull = false;
+  clearTimeout(demoTimer);
   chess.reset();
   lastVerdict = null;
   botLastSan = null;
@@ -925,8 +1097,8 @@ function showStartScreen() {
   if (hasResumableGame() && phase !== 'over') {
     const op = mode === 'opening' ? findOpening(openingId) : null;
     $('continueInfo').textContent = op
-      ? (op.side === 'w' ? 'Дебют: ' : 'Защита: ') + op.name
-      : 'Партия против бота, ход ' + (Math.floor(chess.history().length / 2) + 1) + (playerColor === 'w' ? ', вы белыми' : ', вы чёрными');
+      ? (op.side === 'w' ? 'Дебют: ' : 'Защита: ') + op.name + (opStage === 'demo' ? ' (просмотр)' : opStage === 'test' ? ' (проверка)' : ' (практика)')
+      : (botFull ? 'Бой с сильным ботом, ход ' : 'Партия против бота, ход ') + (Math.floor(chess.history().length / 2) + 1) + (playerColor === 'w' ? ', вы белыми' : ', вы чёрными');
     cont.hidden = false;
   } else {
     cont.hidden = true;
