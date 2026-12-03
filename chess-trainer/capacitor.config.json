@@ -1,0 +1,15 @@
+{
+  "appId": "com.chess.trainer2000",
+  "appName": "Chess Trainer 2000",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#161512",
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "SystemBars": {
+      "style": "DARK"
+    }
+  }
+}

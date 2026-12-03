@@ -52,3 +52,12 @@ Teams хранит встречи в календаре Outlook. Чтобы он
 - Рабочие часы по будням (по умолчанию 09:00–18:00). Если встречи Teams уже подтягиваются,
   этот блок можно выключить.
 - Какие календари учитывать — например, снять галочку с «Праздников» или «Дней рождения».
+
+---
+
+## Chess Trainer 2000 (папка `chess-trainer/`)
+
+Отдельный проект в этом же репозитории: шахматный тренажёр на Capacitor против Stockfish ~2000 Elo
+с подсказками тренера. Описание и инструкция — в [`chess-trainer/README.md`](chess-trainer/README.md).
+APK собирает workflow **Build Chess Trainer APK** (`.github/workflows/build-chess-apk.yml`) при пуше в `main`
+или вручную (Actions → Run workflow); артефакт — **ChessTrainer2000-debug-apk**.

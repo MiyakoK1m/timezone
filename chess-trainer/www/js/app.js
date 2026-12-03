@@ -1,0 +1,675 @@
+// Chess Trainer 2000 — главный модуль: партия против бота ~2000 Elo,
+// «тренер» на полной силе Stockfish, разбор ошибок игрока.
+
+import { Chess } from '../lib/chess.js';
+import { Engine } from './engine.js';
+import { Board, pieceUrl } from './board.js';
+import * as Coach from './coach.js';
+
+// ---------------- параметры ----------------
+const BOT_MOVETIME = 800;                                   // время бота на ход, мс
+const COACH_SEARCH = { multipv: 2, depth: 16, movetime: 1000 }; // анализ перед ходом игрока
+const CHECK_SEARCH = { multipv: 1, depth: 14, movetime: 700 };  // проверка хода игрока
+const BLUNDER = 1.5;       // падение оценки (в пешках), начиная с которого ход считается ошибкой
+const INACCURACY = 0.6;
+
+const STORE_SETTINGS = 'ct2000.settings';
+const STORE_GAME = 'ct2000.game';
+const DEFAULTS = {
+  color: 'w',
+  elo: 2000,
+  autoHints: true,
+  secondArrow: true,
+  evalBar: true,
+  blunderCheck: true,
+};
+
+const ARROW_BEST = '#15781b';
+const ARROW_SECOND = '#3692e7';
+const ARROW_THREAT = '#d64f4f';
+
+// ---------------- состояние ----------------
+const $ = (id) => document.getElementById(id);
+const settings = loadSettings();
+const chess = new Chess();
+const engine = new Engine('engine/stockfish.js');
+
+let playerColor = 'w';
+let phase = 'loading';     // loading | player | checking | bot | paused | over | error
+let token = 0;             // меняется при новой игре/отмене — устаревшие расчёты игнорируются
+let analysis = null;       // результат анализа текущей позиции игрока
+let analysisPromise = null;
+let hintVisible = false;
+let lastVerdict = null;    // { cls, html } — оценка прошлого хода игрока
+let evalScore = null;      // оценка для полосы (с точки зрения белых)
+let botLastSan = null;
+
+const board = new Board($('board'), {
+  canPick(sq) {
+    if (phase !== 'player') return false;
+    const p = chess.get(sq);
+    return !!p && p.color === playerColor;
+  },
+  legalMoves(sq) {
+    return chess.moves({ square: sq, verbose: true }).map((m) => ({ to: m.to, promotion: m.promotion, captured: m.captured }));
+  },
+  onMove(from, to) {
+    onPlayerMove(from, to);
+  },
+});
+
+// ---------------- настройки ----------------
+function loadSettings() {
+  try {
+    return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(STORE_SETTINGS) || '{}'));
+  } catch (_) {
+    return Object.assign({}, DEFAULTS);
+  }
+}
+
+function saveSettings() {
+  try { localStorage.setItem(STORE_SETTINGS, JSON.stringify(settings)); } catch (_) { /* ignore */ }
+}
+
+function saveGame() {
+  try {
+    const moves = chess.history({ verbose: true }).map((m) => m.lan);
+    localStorage.setItem(STORE_GAME, JSON.stringify({ playerColor, moves }));
+  } catch (_) { /* ignore */ }
+}
+
+function restoreGame() {
+  try {
+    const data = JSON.parse(localStorage.getItem(STORE_GAME) || 'null');
+    if (!data || !Array.isArray(data.moves)) return false;
+    playerColor = data.playerColor === 'b' ? 'b' : 'w';
+    chess.reset();
+    for (const lan of data.moves) chess.move(uciToMove(lan));
+    return true;
+  } catch (_) {
+    chess.reset();
+    return false;
+  }
+}
+
+function applySettings() {
+  $('app').classList.toggle('hide-bar', !settings.evalBar);
+  $('eloBadge').textContent = 'Бот ' + settings.elo;
+  $('capLabelOpp').textContent = 'Бот ' + settings.elo;
+  document.querySelectorAll('.elo-val').forEach((el) => { el.textContent = settings.elo; });
+  $('optColor').value = settings.color;
+  $('optElo').value = String(settings.elo);
+  $('optAuto').checked = settings.autoHints;
+  $('optSecond').checked = settings.secondArrow;
+  $('optBar').checked = settings.evalBar;
+  $('optBlunder').checked = settings.blunderCheck;
+}
+
+// ---------------- утилиты ----------------
+function uciToMove(uci) {
+  return { from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.length > 4 ? uci[4] : undefined };
+}
+
+function other(c) {
+  return c === 'w' ? 'b' : 'w';
+}
+
+let toastTimer = null;
+function toast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+}
+
+function setStatus(kind, text) {
+  const el = $('status');
+  el.className = 'status ' + kind;
+  $('statusText').textContent = text;
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+// ---------------- отрисовка ----------------
+function renderPosition() {
+  board.setPosition(chess.board());
+  let checkSq = null;
+  if (chess.inCheck()) {
+    const turn = chess.turn();
+    for (const row of chess.board()) for (const p of row) if (p && p.type === 'k' && p.color === turn) checkSq = p.square;
+  }
+  board.setCheck(checkSq);
+  const hist = chess.history({ verbose: true });
+  const last = hist[hist.length - 1];
+  board.setLastMove(last ? last.from : null, last ? last.to : null);
+  renderCaptures();
+  updateEvalBar();
+}
+
+function renderCaptures() {
+  const start = { p: 8, n: 2, b: 2, r: 2, q: 1 };
+  const count = { w: { p: 0, n: 0, b: 0, r: 0, q: 0 }, b: { p: 0, n: 0, b: 0, r: 0, q: 0 } };
+  for (const row of chess.board()) for (const p of row) if (p && p.type !== 'k') count[p.color][p.type]++;
+  const mat = { w: 0, b: 0 };
+  for (const c of ['w', 'b']) for (const t in count[c]) mat[c] += count[c][t] * Coach.VALUE[t];
+  // фигуры, которые ВЗЯЛ игрок, — это недостающие фигуры бота
+  const html = (victimColor) => {
+    let out = '';
+    let prev = null;
+    for (const t of ['q', 'r', 'b', 'n', 'p']) {
+      const missing = Math.max(0, start[t] - count[victimColor][t]);
+      for (let i = 0; i < missing; i++) {
+        out += '<img src="' + pieceUrl(victimColor, t) + '" alt="" class="' + (prev && prev !== t ? 'gap' : '') + '">';
+        prev = t;
+      }
+    }
+    return out;
+  };
+  $('capMe').innerHTML = html(other(playerColor));
+  $('capOpp').innerHTML = html(playerColor);
+  const diff = mat[playerColor] - mat[other(playerColor)];
+  $('diffMe').textContent = diff > 0 ? '+' + diff : '';
+  $('diffOpp').textContent = diff < 0 ? '+' + (-diff) : '';
+}
+
+function updateEvalBar() {
+  const frac = Coach.evalBarFraction(evalScore);
+  $('evalWhite').style.width = (frac * 100).toFixed(1) + '%';
+  $('evalbar').classList.toggle('flipped', playerColor === 'b');
+  const txt = evalScore ? Coach.formatScore(evalScore) : '0.0';
+  $('evalText').textContent = txt;
+  $('coachScore').textContent = evalScore ? txt : '—';
+}
+
+// Универсальная отрисовка карточки тренера.
+function setCoach({ phaseLabel = '', verdict = null, body = '', actions = null, bad = false }) {
+  $('coachPhase').textContent = phaseLabel;
+  const v = $('coachVerdict');
+  if (verdict) {
+    v.hidden = false;
+    v.className = 'coach-verdict ' + (verdict.cls || '');
+    v.innerHTML = verdict.html;
+  } else {
+    v.hidden = true;
+    v.innerHTML = '';
+  }
+  $('coachBody').innerHTML = body;
+  $('coachBody').scrollTop = 0;
+  const a = $('coachActions');
+  a.innerHTML = '';
+  if (actions && actions.length) {
+    a.hidden = false;
+    for (const act of actions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn ' + (act.cls || '');
+      b.textContent = act.label;
+      b.addEventListener('click', act.onClick);
+      a.appendChild(b);
+    }
+  } else {
+    a.hidden = true;
+  }
+  $('coach').classList.toggle('bad', bad);
+}
+
+const spinner = (text) => '<div class="skeleton"><div class="spinner"></div><span>' + text + '</span></div>';
+
+// ---------------- ход игрока ----------------
+function startPlayerTurn() {
+  phase = 'player';
+  board.setInteractive(true);
+  board.setMarks({});
+  board.setArrows([]);
+  setStatus('player', chess.inCheck() ? 'Ваш ход — вам шах!' : 'Ваш ход');
+  hintVisible = settings.autoHints;
+  analysis = null;
+  const t = token;
+  const fen = chess.fen();
+  renderPlayerCoach();
+  analysisPromise = engine
+    .analyse({
+      fen,
+      ...COACH_SEARCH,
+      onInfo(snap) {
+        if (t !== token || phase !== 'player' || !snap.lines[0] || snap.depth < 8) return;
+        evalScore = snap.lines[0].score;
+        updateEvalBar();
+      },
+    })
+    .then((r) => {
+      if (t !== token || r.cancelled) return r;
+      analysis = r;
+      if (r.lines[0]) evalScore = r.lines[0].score;
+      if (phase === 'player') {
+        updateEvalBar();
+        renderPlayerCoach();
+      }
+      return r;
+    });
+}
+
+function renderPlayerCoach() {
+  const bot = botLastSan ? '<div class="muted">Ход бота: <b>' + esc(botLastSan) + '</b></div>' : '';
+  if (!analysis) {
+    board.setArrows([]);
+    setCoach({
+      phaseLabel: '',
+      verdict: lastVerdict,
+      body: bot + (hintVisible ? spinner('Тренер анализирует позицию…') : '<div class="muted">Ваш ход. Нажмите «Подсказка», чтобы увидеть лучший ход с объяснением.</div>'),
+    });
+    return;
+  }
+  const exp = Coach.explainBest(analysis.fen, analysis.lines, playerColor);
+  const warn = Coach.warnings(analysis.fen, playerColor);
+  const warnHtml = warn.map((w) => '<div class="warn">⚠ ' + esc(w) + '</div>').join('');
+  if (!exp) {
+    setCoach({ verdict: lastVerdict, body: bot + '<div class="muted">Нет данных анализа.</div>' });
+    return;
+  }
+  if (!hintVisible) {
+    board.setArrows([]);
+    setCoach({
+      phaseLabel: '',
+      verdict: lastVerdict,
+      body: bot + '<div>' + esc(Coach.describeEval(exp.score, playerColor)) + ' (' + esc(exp.scoreText) + ').</div>' + warnHtml +
+        '<div class="muted" style="margin-top:4px">Нажмите «Подсказка», чтобы увидеть лучший ход и объяснение.</div>',
+    });
+    return;
+  }
+  const arrows = [{ from: exp.from, to: exp.to, color: ARROW_BEST, opacity: 0.85, width: 0.17, label: '1' }];
+  if (settings.secondArrow && exp.second && exp.second.uci !== exp.uci) {
+    arrows.push({ from: exp.second.from, to: exp.second.to, color: ARROW_SECOND, opacity: 0.6, width: 0.12, label: '2' });
+  }
+  board.setArrows(arrows);
+  let body = bot;
+  body += '<div class="best">Лучший ход: <b>' + esc(exp.san) + '</b> <span class="muted">(' + esc(exp.scoreText) + ')</span></div>';
+  body += '<ul>' + exp.reasons.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>';
+  body += '<div class="muted">' + esc(exp.evalText) + '.</div>';
+  body += warnHtml;
+  if (exp.second) body += '<div class="alt">Второй вариант: <b>' + esc(exp.second.san) + '</b> (' + esc(exp.second.scoreText) + ')</div>';
+  if (exp.line) body += '<div class="line">' + esc(exp.line) + '</div>';
+  setCoach({ phaseLabel: exp.phase, verdict: lastVerdict, body });
+}
+
+function askPromotion(color) {
+  return new Promise((resolve) => {
+    const box = $('promoBox');
+    box.innerHTML = '';
+    for (const t of ['q', 'r', 'b', 'n']) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.style.backgroundImage = 'url(' + pieceUrl(color, t) + ')';
+      b.setAttribute('aria-label', Coach.pieceName(t));
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        $('promo').hidden = true;
+        resolve(t);
+      });
+      box.appendChild(b);
+    }
+    $('promo').hidden = false;
+    $('promo').onclick = () => {
+      $('promo').hidden = true;
+      resolve(null);
+    };
+  });
+}
+
+async function onPlayerMove(from, to) {
+  if (phase !== 'player') return;
+  const candidates = chess.moves({ square: from, verbose: true }).filter((m) => m.to === to);
+  if (!candidates.length) return;
+  let promotion;
+  if (candidates.some((m) => m.promotion)) {
+    promotion = await askPromotion(playerColor);
+    if (!promotion || phase !== 'player') {
+      renderPosition();
+      return;
+    }
+  }
+  const fenBefore = chess.fen();
+  let move;
+  try {
+    move = chess.move({ from, to, promotion });
+  } catch (_) {
+    return;
+  }
+  phase = 'checking';
+  board.setInteractive(false);
+  board.setArrows([]);
+  board.setMarks({});
+  renderPosition();
+  saveGame();
+  const t = token;
+  setStatus('thinking', 'Тренер проверяет ход…');
+  setCoach({ verdict: null, body: spinner('Тренер оценивает ваш ход ' + esc(move.san) + '…') });
+
+  engine.stopCurrent(); // досрочно завершаем анализ позиции до хода
+  const pre = await analysisPromise;
+  if (t !== token) return;
+  await evaluatePlayerMove(fenBefore, move, pre, t);
+}
+
+async function evaluatePlayerMove(fenBefore, move, pre, t) {
+  const lines = pre && !pre.cancelled ? pre.lines : [];
+  if (!lines.length) {
+    lastVerdict = null;
+    return afterPlayerChecked();
+  }
+  const best = lines[0];
+  const Eb = Coach.povNum(best.score, playerColor);
+  let Ea;
+  let afterScore = null;
+  let reply = null;
+
+  if (chess.isCheckmate()) {
+    Ea = 100;
+  } else if (chess.isGameOver()) {
+    Ea = 0;
+  } else if (move.lan === best.pv[0]) {
+    Ea = Eb;
+    afterScore = best.score;
+    if (best.pv.length > 1) reply = { pv: best.pv.slice(1), score: best.score };
+  } else if (lines[1] && move.lan === lines[1].pv[0]) {
+    afterScore = lines[1].score;
+    Ea = Coach.povNum(afterScore, playerColor);
+    if (lines[1].pv.length > 1) reply = { pv: lines[1].pv.slice(1), score: lines[1].score };
+  } else {
+    const r = await engine.analyse({ fen: chess.fen(), ...CHECK_SEARCH });
+    if (t !== token || r.cancelled) return;
+    if (r.lines[0]) {
+      afterScore = r.lines[0].score;
+      Ea = Coach.povNum(afterScore, playerColor);
+      reply = r.lines[0];
+    } else {
+      Ea = Eb;
+    }
+  }
+  if (afterScore) {
+    evalScore = afterScore;
+    updateEvalBar();
+  }
+
+  const loss = Coach.clampEval(Eb) - Coach.clampEval(Ea);
+  const bestSan = Coach.uciToSan(fenBefore, best.pv[0]);
+  const isBest = move.lan === best.pv[0];
+  const san = esc(move.san);
+  const delta = ' (' + Coach.formatPawns(Eb) + ' → ' + Coach.formatPawns(Ea) + ')';
+
+  if (isBest) {
+    lastVerdict = { cls: 'good', html: '✓ <b>' + san + '</b> — отлично, это лучший ход движка!' };
+  } else if (loss < 0.25) {
+    lastVerdict = { cls: 'good', html: '✓ <b>' + san + '</b> — хороший ход, не хуже лучшего (' + esc(bestSan) + ').' };
+  } else if (loss < INACCURACY) {
+    lastVerdict = { cls: 'ok', html: '<b>' + san + '</b> — нормально, но точнее было <b>' + esc(bestSan) + '</b>' + esc(delta) + '.' };
+  } else if (loss < BLUNDER) {
+    lastVerdict = { cls: 'inacc', html: '?! <b>' + san + '</b> — неточность. Сильнее <b>' + esc(bestSan) + '</b>' + esc(delta) + '.' };
+  } else {
+    lastVerdict = { cls: 'bad', html: '?? <b>' + san + '</b> — ошибка' + esc(delta) + '. Лучше было <b>' + esc(bestSan) + '</b>.' };
+  }
+
+  const isBlunder = loss >= BLUNDER && Ea < 4 && Eb > -5 && !chess.isGameOver();
+  if (isBlunder && settings.blunderCheck) {
+    showBlunder(fenBefore, move, lines, reply, Eb, Ea, loss);
+    return;
+  }
+  afterPlayerChecked();
+}
+
+function showBlunder(fenBefore, move, lines, reply, Eb, Ea, loss) {
+  phase = 'paused';
+  setStatus('paused', loss >= 3 ? 'Зевок! Разберите ошибку' : 'Ошибка! Разберите ход');
+  const marks = {};
+  marks[move.from] = 'mark-bad';
+  marks[move.to] = 'mark-bad';
+  board.setMarks(marks);
+  const arrows = [];
+  if (reply && reply.pv.length) {
+    arrows.push({ from: reply.pv[0].slice(0, 2), to: reply.pv[0].slice(2, 4), color: ARROW_THREAT, opacity: 0.85, width: 0.17, label: '!' });
+  }
+  board.setArrows(arrows);
+
+  const exp = Coach.explainBest(fenBefore, lines, playerColor);
+  const threat = reply ? Coach.explainThreat(chess.fen(), reply, other(playerColor)) : '';
+  let body = '<div>Оценка упала на <b>' + loss.toFixed(1) + '</b>: с ' + esc(Coach.formatPawns(Eb)) + ' до ' + esc(Coach.formatPawns(Ea)) + ' (для вас).</div>';
+  if (threat) body += '<div class="warn">✗ ' + esc(threat) + '</div>';
+  if (exp) {
+    body += '<div class="best" style="margin-top:6px">Сильнее было: <b>' + esc(exp.san) + '</b> <span class="muted">(' + esc(exp.scoreText) + ')</span></div>';
+    body += '<ul>' + exp.reasons.slice(0, 3).map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>';
+    if (exp.line) body += '<div class="line">' + esc(exp.line) + '</div>';
+  }
+  setCoach({
+    phaseLabel: loss >= 3 ? 'Зевок' : 'Ошибка',
+    verdict: lastVerdict,
+    body,
+    bad: true,
+    actions: [
+      { label: 'Отменить ход', cls: 'danger', onClick: undo },
+      { label: 'Продолжить', cls: 'ghost', onClick: () => { if (phase === 'paused') { board.setMarks({}); board.setArrows([]); afterPlayerChecked(); } } },
+    ],
+  });
+}
+
+function afterPlayerChecked() {
+  if (chess.isGameOver()) {
+    gameOver();
+    return;
+  }
+  startBotTurn();
+}
+
+// ---------------- ход бота ----------------
+async function startBotTurn() {
+  phase = 'bot';
+  board.setInteractive(false);
+  setStatus('thinking', 'Бот ' + settings.elo + ' Elo думает…');
+  setCoach({ verdict: lastVerdict, body: spinner('Бот ' + settings.elo + ' Elo выбирает ход…') });
+  const t = token;
+  const fen = chess.fen();
+  const r = await engine.analyse({ fen, multipv: 1, limitStrength: true, elo: settings.elo, movetime: BOT_MOVETIME });
+  if (t !== token || r.cancelled) return;
+  if (!r.bestmove) {
+    nextTurn();
+    return;
+  }
+  let m;
+  try {
+    m = chess.move(uciToMove(r.bestmove));
+  } catch (e) {
+    setStatus('over', 'Ошибка движка');
+    return;
+  }
+  botLastSan = m.san;
+  renderPosition();
+  saveGame();
+  nextTurn();
+}
+
+function nextTurn() {
+  if (chess.isGameOver()) {
+    gameOver();
+    return;
+  }
+  if (chess.turn() === playerColor) startPlayerTurn();
+  else startBotTurn();
+}
+
+function gameOver() {
+  phase = 'over';
+  board.setInteractive(false);
+  board.setArrows([]);
+  let title;
+  let text;
+  if (chess.isCheckmate()) {
+    const playerWon = chess.turn() !== playerColor;
+    title = playerWon ? 'Мат! Вы победили 🎉' : 'Мат. Победил бот';
+    text = playerWon
+      ? 'Отличная партия: вы обыграли бота ' + settings.elo + ' Elo.'
+      : 'Нажмите «Отменить», чтобы вернуться назад и найти защиту, или начните новую партию.';
+    evalScore = { type: 'mate', value: 0 };
+  } else {
+    title = 'Ничья';
+    if (chess.isStalemate()) text = 'Пат: у стороны, которая должна ходить, нет легальных ходов.';
+    else if (chess.isThreefoldRepetition()) text = 'Троекратное повторение позиции.';
+    else if (chess.isInsufficientMaterial()) text = 'Недостаточно материала для мата.';
+    else text = 'Правило 50 ходов.';
+    evalScore = { type: 'cp', value: 0 };
+  }
+  updateEvalBar();
+  setStatus('over', title);
+  setCoach({
+    phaseLabel: 'Итог',
+    verdict: lastVerdict,
+    body: '<div class="best"><b>' + esc(title) + '</b></div><div>' + esc(text) + '</div>',
+    actions: [{ label: 'Новая игра', cls: '', onClick: () => openModal('newModal') }],
+  });
+}
+
+// ---------------- кнопки ----------------
+function undo() {
+  if (phase === 'loading' || phase === 'error') return;
+  const hist = chess.history({ verbose: true });
+  if (!hist.some((m) => m.color === playerColor)) {
+    toast('Нечего отменять');
+    return;
+  }
+  token++;
+  engine.cancelAll();
+  $('promo').hidden = true;
+  for (;;) {
+    const m = chess.undo();
+    if (!m || m.color === playerColor) break;
+  }
+  lastVerdict = null;
+  botLastSan = null;
+  analysis = null;
+  board.setMarks({});
+  board.setArrows([]);
+  renderPosition();
+  saveGame();
+  toast('Ход отменён');
+  nextTurn();
+}
+
+function hint() {
+  if (phase === 'paused') {
+    toast('Сначала разберите ошибку: «Отменить ход» или «Продолжить»');
+    return;
+  }
+  if (phase !== 'player') {
+    toast(phase === 'over' ? 'Партия окончена' : 'Подсказка доступна в ваш ход');
+    return;
+  }
+  hintVisible = true;
+  renderPlayerCoach();
+}
+
+function newGame(colorPref) {
+  token++;
+  engine.newGame();
+  playerColor = colorPref === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : colorPref;
+  chess.reset();
+  lastVerdict = null;
+  botLastSan = null;
+  evalScore = null;
+  analysis = null;
+  board.setOrientation(playerColor);
+  board.setMarks({});
+  board.setArrows([]);
+  renderPosition();
+  saveGame();
+  toast(playerColor === 'w' ? 'Вы играете белыми' : 'Вы играете чёрными');
+  nextTurn();
+}
+
+function openModal(id) {
+  $(id).hidden = false;
+}
+
+function closeModals() {
+  document.querySelectorAll('.modal').forEach((m) => { m.hidden = true; });
+}
+
+function bindUI() {
+  $('btnHint').addEventListener('click', hint);
+  $('btnUndo').addEventListener('click', undo);
+  $('btnNew').addEventListener('click', () => openModal('newModal'));
+  $('btnSettings').addEventListener('click', () => openModal('settingsModal'));
+
+  document.querySelectorAll('.modal').forEach((m) => {
+    m.addEventListener('click', (e) => {
+      if (e.target === m || e.target.hasAttribute('data-close')) closeModals();
+    });
+  });
+  document.querySelectorAll('#newModal .pick').forEach((b) => {
+    b.addEventListener('click', () => {
+      closeModals();
+      if (phase === 'loading' || phase === 'error') return;
+      newGame(b.dataset.color);
+    });
+  });
+
+  $('optColor').addEventListener('change', (e) => { settings.color = e.target.value; saveSettings(); });
+  $('optElo').addEventListener('change', (e) => {
+    settings.elo = parseInt(e.target.value, 10) || 2000;
+    saveSettings();
+    applySettings();
+    if (phase === 'bot') setStatus('thinking', 'Бот ' + settings.elo + ' Elo думает…');
+  });
+  $('optAuto').addEventListener('change', (e) => {
+    settings.autoHints = e.target.checked;
+    saveSettings();
+    if (phase === 'player') {
+      hintVisible = settings.autoHints;
+      renderPlayerCoach();
+    }
+  });
+  $('optSecond').addEventListener('change', (e) => {
+    settings.secondArrow = e.target.checked;
+    saveSettings();
+    if (phase === 'player') renderPlayerCoach();
+  });
+  $('optBar').addEventListener('change', (e) => { settings.evalBar = e.target.checked; saveSettings(); applySettings(); });
+  $('optBlunder').addEventListener('change', (e) => { settings.blunderCheck = e.target.checked; saveSettings(); });
+
+  // запрет масштабирования жестами (на случай, если WebView игнорирует viewport)
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
+  document.addEventListener('dblclick', (e) => e.preventDefault());
+  document.addEventListener('touchmove', (e) => {
+    if (e.touches.length > 1) e.preventDefault();
+  }, { passive: false });
+}
+
+// ---------------- запуск ----------------
+async function boot() {
+  applySettings();
+  bindUI();
+  if (!restoreGame()) {
+    playerColor = settings.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : settings.color;
+  }
+  board.setOrientation(playerColor);
+  renderPosition();
+  setStatus('thinking', 'Загрузка движка…');
+  setCoach({ body: spinner('Загружается Stockfish (работает офлайн)…') });
+  engine.onError = (err) => {
+    phase = 'error';
+    setStatus('over', 'Движок недоступен');
+    setCoach({ body: '<div class="warn">' + esc(err.message) + '</div>' });
+  };
+  try {
+    await engine.init();
+  } catch (err) {
+    engine.onError(err);
+    return;
+  }
+  const hist = chess.history({ verbose: true });
+  const last = hist[hist.length - 1];
+  if (last && last.color !== playerColor) botLastSan = last.san;
+  nextTurn();
+}
+
+boot();

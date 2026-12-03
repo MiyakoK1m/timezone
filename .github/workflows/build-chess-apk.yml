@@ -1,0 +1,60 @@
+# Сборка debug-APK «Chess Trainer 2000» из папки chess-trainer/ этого репозитория.
+name: Build Chess Trainer APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'chess-trainer/**'
+      - '.github/workflows/build-chess-apk.yml'
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: chess-trainer
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: chess-trainer/package-lock.json
+
+      - name: Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: npm-пакеты (chess.js, stockfish, Capacitor) + копирование движка в www/
+        run: npm ci
+
+      - name: Добавить / синхронизировать Android-платформу
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+          node scripts/patch-android.js
+
+      - name: Сборка debug APK
+        working-directory: chess-trainer/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Загрузить APK в Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessTrainer2000-debug-apk
+          path: chess-trainer/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

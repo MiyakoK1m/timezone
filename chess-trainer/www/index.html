@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#161512">
+  <meta name="format-detection" content="telephone=no">
+  <title>Chess Trainer 2000</title>
+  <link rel="icon" href="assets/pieces/wN.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Верхняя панель: статус, сбитые фигуры, полоса оценки -->
+    <header class="top">
+      <div class="top-row">
+        <div class="status" id="status"><span class="dot"></span><span id="statusText">Загрузка движка…</span></div>
+        <div class="badge" id="eloBadge">Бот 2000</div>
+      </div>
+      <div class="captures">
+        <div class="cap-row"><span class="cap-label" id="capLabelOpp">Бот</span><span class="cap-pieces" id="capOpp"></span><span class="cap-diff" id="diffOpp"></span></div>
+        <div class="cap-row"><span class="cap-label">Вы</span><span class="cap-pieces" id="capMe"></span><span class="cap-diff" id="diffMe"></span></div>
+      </div>
+      <div class="evalbar" id="evalbar" aria-label="Оценка позиции">
+        <div class="evalbar-white" id="evalWhite"></div>
+        <span class="evalbar-text" id="evalText">0.0</span>
+      </div>
+    </header>
+
+    <!-- Доска -->
+    <main class="board-wrap">
+      <div id="board"></div>
+      <div class="promo" id="promo" hidden>
+        <div class="promo-box" id="promoBox"></div>
+      </div>
+    </main>
+
+    <!-- Нижняя панель -->
+    <section class="coach" id="coach">
+      <div class="coach-head">
+        <span class="coach-title">Совет тренера</span>
+        <span class="coach-phase" id="coachPhase"></span>
+        <span class="coach-score" id="coachScore">—</span>
+      </div>
+      <div class="coach-verdict" id="coachVerdict" hidden></div>
+      <div class="coach-body" id="coachBody">Тренер готовится…</div>
+      <div class="coach-actions" id="coachActions" hidden></div>
+    </section>
+
+    <nav class="controls">
+      <button class="ctl" id="btnHint" type="button">
+        <svg viewBox="0 0 24 24"><path d="M9 21h6v-1.5H9V21zm3-19a7 7 0 0 0-4 12.74V17h8v-2.26A7 7 0 0 0 12 2zm2.85 11.1-.85.6V15h-4v-1.3l-.85-.6A5 5 0 1 1 14.85 13.1z"/></svg>
+        <span>Подсказка</span>
+      </button>
+      <button class="ctl" id="btnUndo" type="button">
+        <svg viewBox="0 0 24 24"><path d="M12.5 8c-2.65 0-5.05 1-6.9 2.6L2 7v9h9l-3.62-3.62A7.95 7.95 0 0 1 12.5 10.5c3.54 0 6.55 2.31 7.6 5.5l2.37-.78A10.5 10.5 0 0 0 12.5 8z"/></svg>
+        <span>Отменить</span>
+      </button>
+      <button class="ctl" id="btnNew" type="button">
+        <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+        <span>Новая игра</span>
+      </button>
+      <button class="ctl" id="btnSettings" type="button">
+        <svg viewBox="0 0 24 24"><path d="M19.14 12.94a7.07 7.07 0 0 0 0-1.88l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54A.48.48 0 0 0 13.93 2h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.73 8.47a.48.48 0 0 0 .12.61l2.03 1.58a7.07 7.07 0 0 0 0 1.88l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.25.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.48.48 0 0 0-.12-.61l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+        <span>Настройки</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Модальное окно: новая игра -->
+  <div class="modal" id="newModal" hidden>
+    <div class="sheet">
+      <h2>Новая игра</h2>
+      <p class="muted">Выберите цвет. Бот играет в силу ~<b class="elo-val">2000</b> Elo.</p>
+      <div class="choice">
+        <button type="button" class="pick" data-color="w"><img src="assets/pieces/wK.svg" alt=""><span>Белыми</span></button>
+        <button type="button" class="pick" data-color="random"><img src="assets/pieces/wN.svg" alt="" class="half"><span>Случайно</span></button>
+        <button type="button" class="pick" data-color="b"><img src="assets/pieces/bK.svg" alt=""><span>Чёрными</span></button>
+      </div>
+      <button type="button" class="btn ghost" data-close>Отмена</button>
+    </div>
+  </div>
+
+  <!-- Модальное окно: настройки -->
+  <div class="modal" id="settingsModal" hidden>
+    <div class="sheet">
+      <h2>Настройки</h2>
+      <label class="row">
+        <span>Цвет в следующей партии</span>
+        <select id="optColor">
+          <option value="w">Белые</option>
+          <option value="b">Чёрные</option>
+          <option value="random">Случайно</option>
+        </select>
+      </label>
+      <label class="row">
+        <span>Сила бота</span>
+        <select id="optElo">
+          <option value="1500">1500 Elo</option>
+          <option value="1800">1800 Elo</option>
+          <option value="2000">2000 Elo (КМС)</option>
+          <option value="2200">2200 Elo (мастер)</option>
+          <option value="2500">2500 Elo (гроссмейстер)</option>
+        </select>
+      </label>
+      <label class="row switch">
+        <span>Авто-подсказки<small>Тренер сам показывает лучший ход</small></span>
+        <input type="checkbox" id="optAuto">
+      </label>
+      <label class="row switch">
+        <span>Вторая стрелка<small>Показывать второй по силе ход</small></span>
+        <input type="checkbox" id="optSecond">
+      </label>
+      <label class="row switch">
+        <span>Полоса оценки<small>Перевес белых/чёрных вверху экрана</small></span>
+        <input type="checkbox" id="optBar">
+      </label>
+      <label class="row switch">
+        <span>Разбор ошибок<small>Пауза после зевка (−1.5 и больше)</small></span>
+        <input type="checkbox" id="optBlunder">
+      </label>
+      <p class="muted small">Движок: Stockfish 19 (lite, WASM, GPLv3) — работает без интернета. Фигуры: Cburnett, CC BY-SA 3.0.</p>
+      <button type="button" class="btn" data-close>Готово</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
