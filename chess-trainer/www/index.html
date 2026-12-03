@@ -77,7 +77,18 @@
         <button type="button" class="pick" data-color="random"><img src="assets/pieces/wN.svg" alt="" class="half"><span>Случайно</span></button>
         <button type="button" class="pick" data-color="b"><img src="assets/pieces/bK.svg" alt=""><span>Чёрными</span></button>
       </div>
+      <button type="button" class="btn ghost" id="btnOpenings">♞ Тренировка дебютов и защит</button>
       <button type="button" class="btn ghost" data-close>Отмена</button>
+    </div>
+  </div>
+
+  <!-- Модальное окно: выбор дебюта / защиты -->
+  <div class="modal" id="openingModal" hidden>
+    <div class="sheet">
+      <h2>Дебюты и защиты</h2>
+      <p class="muted">Соперник играет по теории, а вы находите правильные ходы. Тренер объясняет идею каждого хода. После линии партия продолжается против бота.</p>
+      <div id="openingList"></div>
+      <button type="button" class="btn ghost" data-close>Закрыть</button>
     </div>
   </div>
 

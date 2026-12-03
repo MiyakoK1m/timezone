@@ -5,6 +5,7 @@ import { Chess } from '../lib/chess.js';
 import { Engine } from './engine.js';
 import { Board, pieceUrl } from './board.js';
 import * as Coach from './coach.js';
+import { OPENINGS, findOpening } from './openings.js';
 
 // ---------------- параметры ----------------
 const BOT_MOVETIME = 800;                                   // время бота на ход, мс
@@ -15,6 +16,8 @@ const INACCURACY = 0.6;
 
 const STORE_SETTINGS = 'ct2000.settings';
 const STORE_GAME = 'ct2000.game';
+const STORE_OPENINGS = 'ct2000.openings';
+const BOOK_DELAY = 450;    // пауза перед теоретическим ходом соперника, мс
 const DEFAULTS = {
   color: 'w',
   elo: 2000,
@@ -43,6 +46,10 @@ let hintVisible = false;
 let lastVerdict = null;    // { cls, html } — оценка прошлого хода игрока
 let evalScore = null;      // оценка для полосы (с точки зрения белых)
 let botLastSan = null;
+let mode = 'game';         // game — игра с ботом | opening — тренировка дебюта
+let openingId = null;
+let opErrors = 0;
+let opHints = 0;
 
 const board = new Board($('board'), {
   canPick(sq) {
@@ -74,7 +81,7 @@ function saveSettings() {
 function saveGame() {
   try {
     const moves = chess.history({ verbose: true }).map((m) => m.lan);
-    localStorage.setItem(STORE_GAME, JSON.stringify({ playerColor, moves }));
+    localStorage.setItem(STORE_GAME, JSON.stringify({ playerColor, moves, mode, openingId, opErrors, opHints }));
   } catch (_) { /* ignore */ }
 }
 
@@ -85,6 +92,12 @@ function restoreGame() {
     playerColor = data.playerColor === 'b' ? 'b' : 'w';
     chess.reset();
     for (const lan of data.moves) chess.move(uciToMove(lan));
+    if (data.mode === 'opening' && findOpening(data.openingId)) {
+      mode = 'opening';
+      openingId = data.openingId;
+      opErrors = data.opErrors || 0;
+      opHints = data.opHints || 0;
+    }
     return true;
   } catch (_) {
     chess.reset();
@@ -180,8 +193,9 @@ function updateEvalBar() {
   $('evalWhite').style.width = (frac * 100).toFixed(1) + '%';
   $('evalbar').classList.toggle('flipped', playerColor === 'b');
   const txt = evalScore ? Coach.formatScore(evalScore) : '0.0';
-  $('evalText').textContent = txt;
-  $('coachScore').textContent = evalScore ? txt : '—';
+  $('evalText').textContent = mode === 'opening' ? 'теория' : txt;
+  $('coachScore').textContent = mode === 'opening' ? 'теория' : evalScore ? txt : '—';
+  $('eloBadge').textContent = mode === 'opening' ? 'Дебют' : 'Бот ' + settings.elo;
 }
 
 // Универсальная отрисовка карточки тренера.
@@ -344,6 +358,10 @@ async function onPlayerMove(from, to) {
   board.setMarks({});
   renderPosition();
   saveGame();
+  if (mode === 'opening') {
+    onOpeningMove(move);
+    return;
+  }
   const t = token;
   setStatus('thinking', 'Тренер проверяет ход…');
   setCoach({ verdict: null, body: spinner('Тренер оценивает ваш ход ' + esc(move.san) + '…') });
@@ -490,6 +508,22 @@ async function startBotTurn() {
 }
 
 function nextTurn() {
+  if (mode === 'opening') {
+    const op = findOpening(openingId);
+    const ply = chess.history().length;
+    if (!op) {
+      mode = 'game';
+    } else if (ply >= op.moves.length) {
+      finishOpening();
+      return;
+    } else if (chess.turn() === playerColor) {
+      openingPlayerTurn();
+      return;
+    } else {
+      openingBookMove();
+      return;
+    }
+  }
   if (chess.isGameOver()) {
     gameOver();
     return;
@@ -529,6 +563,199 @@ function gameOver() {
   });
 }
 
+
+// ---------------- тренировка дебютов ----------------
+function loadOpeningStats() {
+  try { return JSON.parse(localStorage.getItem(STORE_OPENINGS) || '{}'); } catch (_) { return {}; }
+}
+
+function renderOpeningList() {
+  const stats = loadOpeningStats();
+  const list = $('openingList');
+  list.innerHTML = '';
+  const groups = [
+    { side: 'w', title: 'Дебюты за белых' },
+    { side: 'b', title: 'Защиты за чёрных' },
+  ];
+  for (const g of groups) {
+    const h = document.createElement('div');
+    h.className = 'op-group';
+    h.textContent = g.title;
+    list.appendChild(h);
+    for (const op of OPENINGS.filter((o) => o.side === g.side)) {
+      const st = stats[op.id];
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'op-item';
+      const plies = Math.ceil(op.moves.length / 2);
+      b.innerHTML = '<img src="' + pieceUrl(op.side, 'n') + '" alt="">' +
+        '<span class="op-text"><b>' + esc(op.name) + '</b><small>' + esc(op.about) + '</small></span>' +
+        '<span class="op-stat">' + (st ? '✓ ' + st.done + '×' + (st.best === 0 ? '<br>без ошибок' : '<br>лучшее: ' + st.best + ' ош.') : plies + ' ходов') + '</span>';
+      b.addEventListener('click', () => {
+        closeModals();
+        if (phase === 'loading' || phase === 'error') return;
+        startOpening(op.id);
+      });
+      list.appendChild(b);
+    }
+  }
+}
+
+function startOpening(id) {
+  const op = findOpening(id);
+  if (!op) return;
+  token++;
+  engine.newGame();
+  mode = 'opening';
+  openingId = id;
+  opErrors = 0;
+  opHints = 0;
+  playerColor = op.side;
+  chess.reset();
+  lastVerdict = null;
+  botLastSan = null;
+  evalScore = null;
+  analysis = null;
+  board.setOrientation(playerColor);
+  board.setMarks({});
+  board.setArrows([]);
+  renderPosition();
+  saveGame();
+  toast(op.name + (op.side === 'w' ? ' — вы белыми' : ' — вы чёрными'));
+  nextTurn();
+}
+
+function bookComment(index) {
+  const op = findOpening(openingId);
+  return op && op.moves[index] ? op.moves[index][1] : '';
+}
+
+function openingBookMove() {
+  const op = findOpening(openingId);
+  phase = 'bot';
+  board.setInteractive(false);
+  setStatus('thinking', 'Соперник играет по теории…');
+  const t = token;
+  setTimeout(() => {
+    if (t !== token || mode !== 'opening') return;
+    const ply = chess.history().length;
+    const m = chess.move(uciToMove(op.moves[ply][0]));
+    botLastSan = m.san;
+    renderPosition();
+    saveGame();
+    nextTurn();
+  }, BOOK_DELAY);
+}
+
+function openingPlayerTurn(keepHint) {
+  phase = 'player';
+  board.setInteractive(true);
+  board.setMarks({});
+  hintVisible = !!keepHint;
+  setStatus('player', 'Ваш ход по теории');
+  renderOpeningCoach();
+}
+
+function renderOpeningCoach() {
+  const op = findOpening(openingId);
+  const ply = chess.history().length;
+  const total = op.moves.length;
+  const done = Math.round((ply / total) * 100);
+  let body = '<div><b>' + esc(op.name) + '</b> <span class="muted">· ' + esc(op.eco) + ' · ход ' + (Math.floor(ply / 2) + 1) + '</span></div>';
+  body += '<div class="progress"><div style="width:' + done + '%"></div></div>';
+  if (ply === 0) body += '<div class="muted">' + esc(op.about) + '</div>';
+  if (ply > 0 && botLastSan) {
+    body += '<div class="opp">Соперник: <b>' + esc(botLastSan) + '</b> — ' + esc(bookComment(ply - 1)) + '</div>';
+  }
+  const expected = op.moves[ply][0];
+  if (hintVisible) {
+    const san = Coach.uciToSan(chess.fen(), expected);
+    body += '<div class="best">Ход по теории: <b>' + esc(san) + '</b></div><div>' + esc(bookComment(ply)) + '</div>';
+    board.setArrows([{ from: expected.slice(0, 2), to: expected.slice(2, 4), color: ARROW_BEST, opacity: 0.85, width: 0.17 }]);
+  } else {
+    body += '<div class="task">Найдите теоретический ход. Не уверены — нажмите «Подсказка».</div>';
+    board.setArrows([]);
+  }
+  body += '<div class="muted" style="margin-top:6px">Ошибок: ' + opErrors + ' · подсказок: ' + opHints + '</div>';
+  setCoach({ phaseLabel: op.side === 'w' ? 'Дебют' : 'Защита', verdict: lastVerdict, body });
+}
+
+function onOpeningMove(move) {
+  const op = findOpening(openingId);
+  const ply = chess.history().length - 1;
+  const expected = op.moves[ply][0];
+  if (move.lan === expected) {
+    lastVerdict = { cls: 'good', html: '✓ <b>' + esc(move.san) + '</b> — ' + esc(op.moves[ply][1]) };
+    nextTurn();
+    return;
+  }
+  opErrors++;
+  saveGame();
+  phase = 'paused';
+  setStatus('paused', 'Не по теории');
+  board.setMarks({ [move.from]: 'mark-bad', [move.to]: 'mark-bad' });
+  board.setArrows([]);
+  const fenBefore = move.before;
+  const facts = Coach.analyseMove(fenBefore, expected);
+  let idea = '';
+  if (facts) {
+    if (facts.castle) idea = 'Подумайте о безопасности короля.';
+    else if (facts.capture) idea = 'Здесь нужно что-то взять.';
+    else if (facts.development) idea = 'Подумайте, какая лёгкая фигура ещё не развита.';
+    else if (facts.piece === 'p') idea = 'Правильный ход делает пешка.';
+    else idea = 'Правильный ход делает ' + Coach.pieceName(facts.piece) + '.';
+  }
+  let body = '<div><b>' + esc(move.san) + '</b> — в линии «' + esc(op.name) + '» так не играют.</div>';
+  if (idea) body += '<div class="warn">Подсказка-намёк: ' + esc(idea) + '</div>';
+  setCoach({
+    phaseLabel: 'Ошибка',
+    verdict: null,
+    body,
+    bad: true,
+    actions: [
+      { label: 'Попробовать ещё', cls: '', onClick: () => retractOpeningMove(false) },
+      { label: 'Показать ход', cls: 'ghost', onClick: () => { opHints++; retractOpeningMove(true); } },
+    ],
+  });
+}
+
+function retractOpeningMove(showHint) {
+  if (phase !== 'paused' || mode !== 'opening') return;
+  token++;
+  chess.undo();
+  board.setMarks({});
+  renderPosition();
+  saveGame();
+  openingPlayerTurn(showHint);
+}
+
+function finishOpening() {
+  const op = findOpening(openingId);
+  phase = 'done';
+  board.setInteractive(false);
+  board.setArrows([]);
+  const stats = loadOpeningStats();
+  const st = stats[op.id] || { done: 0, best: null };
+  st.done++;
+  st.best = st.best === null ? opErrors : Math.min(st.best, opErrors);
+  stats[op.id] = st;
+  try { localStorage.setItem(STORE_OPENINGS, JSON.stringify(stats)); } catch (_) { /* ignore */ }
+  setStatus('over', 'Линия пройдена!');
+  const perfect = opErrors === 0 && opHints === 0;
+  let body = '<div class="best"><b>' + esc(op.name) + '</b> — ' + (perfect ? 'без единой ошибки! 🎉' : 'пройдено.') + '</div>';
+  body += '<div>Ошибок: <b>' + opErrors + '</b>, подсказок: <b>' + opHints + '</b>. Пройдено раз: ' + st.done + '.</div>';
+  body += '<div class="muted" style="margin-top:4px">Теперь можно доиграть эту позицию против бота ' + settings.elo + ' Elo с тренером — так дебют закрепляется лучше всего.</div>';
+  setCoach({
+    phaseLabel: 'Итог',
+    verdict: lastVerdict,
+    body,
+    actions: [
+      { label: 'Играть с ботом', cls: '', onClick: () => { mode = 'game'; openingId = null; lastVerdict = null; saveGame(); updateEvalBar(); nextTurn(); } },
+      { label: 'Повторить', cls: 'ghost', onClick: () => startOpening(op.id) },
+    ],
+  });
+}
+
 // ---------------- кнопки ----------------
 function undo() {
   if (phase === 'loading' || phase === 'error') return;
@@ -565,6 +792,12 @@ function hint() {
     return;
   }
   hintVisible = true;
+  if (mode === 'opening') {
+    opHints++;
+    saveGame();
+    renderOpeningCoach();
+    return;
+  }
   renderPlayerCoach();
 }
 
@@ -572,6 +805,8 @@ function newGame(colorPref) {
   token++;
   engine.newGame();
   playerColor = colorPref === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : colorPref;
+  mode = 'game';
+  openingId = null;
   chess.reset();
   lastVerdict = null;
   botLastSan = null;
@@ -611,6 +846,12 @@ function bindUI() {
       if (phase === 'loading' || phase === 'error') return;
       newGame(b.dataset.color);
     });
+  });
+
+  $('btnOpenings').addEventListener('click', () => {
+    closeModals();
+    renderOpeningList();
+    openModal('openingModal');
   });
 
   $('optColor').addEventListener('change', (e) => { settings.color = e.target.value; saveSettings(); });
