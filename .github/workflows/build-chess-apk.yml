@@ -3,7 +3,7 @@ name: Build Chess Trainer APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, ccr-642631a7-leipd7]
     paths:
       - 'chess-trainer/**'
       - '.github/workflows/build-chess-apk.yml'
